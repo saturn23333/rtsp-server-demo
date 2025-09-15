@@ -319,6 +319,34 @@ std::string RTSPServer::getClientIP(int socket) {
     return "127.0.0.1";
 }
 
+std::string RTSPServer::getServerIP() {
+    // 获取服务器的实际 IP 地址
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock == -1) {
+        return "127.0.0.1";
+    }
+
+    struct sockaddr_in server_addr;
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_addr.s_addr = inet_addr("8.8.8.8"); // 使用 Google DNS
+    server_addr.sin_port = htons(53);
+
+    if (connect(sock, (struct sockaddr*)&server_addr, sizeof(server_addr)) == -1) {
+        close(sock);
+        return "127.0.0.1";
+    }
+
+    struct sockaddr_in local_addr;
+    socklen_t len = sizeof(local_addr);
+    if (getsockname(sock, (struct sockaddr*)&local_addr, &len) == -1) {
+        close(sock);
+        return "127.0.0.1";
+    }
+
+    close(sock);
+    return inet_ntoa(local_addr.sin_addr);
+}
+
 bool RTSPServer::parseTransport(const std::string& transport, int& rtpPort, int& rtcpPort) {
     size_t clientPortPos = transport.find("client_port=");
     if (clientPortPos == std::string::npos) {
@@ -343,10 +371,13 @@ bool RTSPServer::parseTransport(const std::string& transport, int& rtpPort, int&
 std::string RTSPServer::generateSDP(const std::string& filename) {
     std::ostringstream oss;
 
+    // 获取服务器的实际 IP 地址
+    std::string serverIP = getServerIP();
+
     oss << "v=0\r\n";
-    oss << "o=- 0 0 IN IP4 127.0.0.1\r\n";
+    oss << "o=- 0 0 IN IP4 " << serverIP << "\r\n";
     oss << "s=" << filename << "\r\n";
-    oss << "c=IN IP4 127.0.0.1\r\n";
+    oss << "c=IN IP4 " << serverIP << "\r\n";
     oss << "t=0 0\r\n";
     oss << "m=video 0 RTP/AVP 96\r\n";
     oss << "a=rtpmap:96 H264/90000\r\n";

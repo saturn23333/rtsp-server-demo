@@ -64,6 +64,7 @@ private:
     // 工具函数
     std::string generateSessionId();
     std::string getClientIP(int socket);
+    std::string getServerIP();
     bool parseTransport(const std::string& transport, int& rtpPort, int& rtcpPort);
     std::string generateSDP(const std::string& filename);
 
