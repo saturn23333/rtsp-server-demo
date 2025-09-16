@@ -66,7 +66,9 @@ private:
     std::string getClientIP(int socket);
     std::string getServerIP();
     bool parseTransport(const std::string& transport, int& rtpPort, int& rtcpPort);
-    std::string generateSDP(const std::string& filename);
+    std::string generateSDP(const std::string& filename, const std::string& sps = "", const std::string& pps = "");
+    void extractSPSandPPS(MediaFile& mediaFile, std::string& sps, std::string& pps);
+    std::string base64Encode(const std::vector<uint8_t>& data);
 
     // 网络相关
     bool createServerSocket();

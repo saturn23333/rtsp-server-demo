@@ -46,18 +46,30 @@ void RTPHelper::reset() {
 }
 
 std::vector<uint8_t> RTPHelper::createRTPHeader(bool marker, uint32_t timestamp) {
-    std::vector<uint8_t> header(sizeof(RTPHeader));
-    RTPHeader* rtpHeader = reinterpret_cast<RTPHeader*>(header.data());
+    std::vector<uint8_t> header(12); // RTP头部固定12字节
 
-    rtpHeader->version = 2;
-    rtpHeader->padding = 0;
-    rtpHeader->extension = 0;
-    rtpHeader->cc = 0;
-    rtpHeader->marker = marker ? 1 : 0;
-    rtpHeader->pt = payloadType_;
-    rtpHeader->seq = htons(sequenceNumber_++);
-    rtpHeader->timestamp = htonl(timestamp);
-    rtpHeader->ssrc = htonl(ssrc_);
+    // 第1字节: V(2) P(1) X(1) CC(4) = 10000000 (0x80)
+    header[0] = 0x80; // version=2, padding=0, extension=0, cc=0
+
+    // 第2字节: M(1) PT(7)
+    header[1] = (marker ? 0x80 : 0x00) | (payloadType_ & 0x7F);
+
+    // 第3-4字节: 序列号 (network byte order)
+    uint16_t seq = sequenceNumber_++;
+    header[2] = (seq >> 8) & 0xFF;
+    header[3] = seq & 0xFF;
+
+    // 第5-8字节: 时间戳 (network byte order)
+    header[4] = (timestamp >> 24) & 0xFF;
+    header[5] = (timestamp >> 16) & 0xFF;
+    header[6] = (timestamp >> 8) & 0xFF;
+    header[7] = timestamp & 0xFF;
+
+    // 第9-12字节: SSRC (network byte order)
+    header[8] = (ssrc_ >> 24) & 0xFF;
+    header[9] = (ssrc_ >> 16) & 0xFF;
+    header[10] = (ssrc_ >> 8) & 0xFF;
+    header[11] = ssrc_ & 0xFF;
 
     return header;
 }

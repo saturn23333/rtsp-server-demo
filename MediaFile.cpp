@@ -1,6 +1,8 @@
 #include "MediaFile.h"
 #include <iostream>
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 
 MediaFile::MediaFile(const std::string& filename)
     : filename_(filename), fileSize_(0), isOpen_(false), bufferPos_(0) {
@@ -18,7 +20,7 @@ bool MediaFile::open() {
 
     file_.open(filename_, std::ios::binary | std::ios::ate);
     if (!file_.is_open()) {
-        std::cerr << "Failed to open file: " << filename_ << std::endl;
+        std::cerr << "Failed to open file: " << filename_ << " - " << strerror(errno) << std::endl;
         return false;
     }
 
