@@ -180,7 +180,8 @@ RTSPReply RTSPReply::internalError(int cseq) {
 // RTSPSession 实现
 RTSPSession::RTSPSession(const std::string& sessionId, int clientSocket)
     : sessionId_(sessionId), clientSocket_(clientSocket),
-      rtpPort_(0), rtcpPort_(0), state_(INIT) {
+      rtpPort_(0), rtcpPort_(0), serverRtpPort_(0), serverRtcpPort_(0), state_(INIT),
+      transportMode_(UDP_TRANSPORT), rtpChannelId_(0), rtcpChannelId_(1) {
 }
 
 RTSPSession::~RTSPSession() {

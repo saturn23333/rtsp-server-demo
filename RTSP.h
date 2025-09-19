@@ -84,14 +84,36 @@ public:
     const std::string& getSessionId() const { return sessionId_; }
     int getClientSocket() const { return clientSocket_; }
 
+    // 传输模式
+    enum TransportMode {
+        UDP_TRANSPORT,
+        TCP_TRANSPORT
+    };
+
     // RTP 相关设置
     void setRTPPort(int port) { rtpPort_ = port; }
     void setRTCPPort(int port) { rtcpPort_ = port; }
     void setClientIP(const std::string& ip) { clientIP_ = ip; }
+    void setServerRTPPort(int port) { serverRtpPort_ = port; }
+    void setServerRTCPPort(int port) { serverRtcpPort_ = port; }
+
+    // TCP传输相关
+    void setTransportMode(TransportMode mode) { transportMode_ = mode; }
+    void setInterleavedChannels(int rtpChannel, int rtcpChannel) {
+        rtpChannelId_ = rtpChannel;
+        rtcpChannelId_ = rtcpChannel;
+    }
 
     int getRTPPort() const { return rtpPort_; }
     int getRTCPPort() const { return rtcpPort_; }
     const std::string& getClientIP() const { return clientIP_; }
+    int getServerRTPPort() const { return serverRtpPort_; }
+    int getServerRTCPPort() const { return serverRtcpPort_; }
+
+    TransportMode getTransportMode() const { return transportMode_; }
+    int getRTPChannelId() const { return rtpChannelId_; }
+    int getRTCPChannelId() const { return rtcpChannelId_; }
+    bool isTCPMode() const { return transportMode_ == TCP_TRANSPORT; }
 
     // 会话状态
     enum State {
@@ -113,9 +135,16 @@ private:
     int clientSocket_;
     int rtpPort_;
     int rtcpPort_;
+    int serverRtpPort_;
+    int serverRtcpPort_;
     std::string clientIP_;
     State state_;
     std::string mediaFilename_;
+
+    // TCP传输相关
+    TransportMode transportMode_;
+    int rtpChannelId_;
+    int rtcpChannelId_;
 };
 
 #endif

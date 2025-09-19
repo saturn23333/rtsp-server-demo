@@ -9,11 +9,12 @@
 #include <iostream>
 #include <sstream>
 #include <iomanip>
+#include <cctype>
 
 RTSPServer::RTSPServer(int port)
     : port_(port), serverSocket_(-1), running_(false),
       threadPool_(std::make_unique<ThreadPool>(MAX_CLIENTS)),
-      mediaDirectory_("./") {
+      mediaDirectory_("./"), rtpPortMin_(50000), rtpPortMax_(50099), currentRtpPort_(50000) {
 }
 
 RTSPServer::~RTSPServer() {
@@ -74,6 +75,10 @@ void RTSPServer::setMediaDirectory(const std::string& dir) {
     }
 }
 
+void RTSPServer::setPublicIP(const std::string& publicIP) {
+    publicIP_ = publicIP;
+}
+
 void RTSPServer::acceptLoop() {
     while (running_) {
         struct sockaddr_in clientAddr;
@@ -108,10 +113,23 @@ void RTSPServer::handleClient(int clientSocket) {
             break; // 客户端断开连接
         }
 
-        buffer[bytesReceived] = '\0';
-        std::string message(buffer);
+        // 检查是否是interleaved数据（以$开头）
+        if (bytesReceived >= 4 && buffer[0] == '$') {
+            // 这是RTP/RTCP interleaved数据，忽略处理
+            continue;
+        }
 
-        handleRTSPMessage(message, session);
+        // 检查是否是文本数据（RTSP消息通常以字母开头）
+        if (bytesReceived > 0 && (isalpha(buffer[0]) || buffer[0] == '\r' || buffer[0] == '\n')) {
+            buffer[bytesReceived] = '\0';
+            std::string message(buffer);
+
+            // 过滤空消息和只包含换行的消息
+            if (message.find_first_not_of(" \r\n\t") != std::string::npos) {
+                handleRTSPMessage(message, session);
+            }
+        }
+        // 忽略其他二进制数据
     }
 
     // 清理会话
@@ -162,20 +180,11 @@ RTSPReply RTSPServer::handleOptions(const RTSPRequest& request) {
 RTSPReply RTSPServer::handleDescribe(const RTSPRequest& request) {
     std::string uri = request.getUri();
 
-    // 调试输出
-    std::cout << "DEBUG: Received URI: [" << uri << "]" << std::endl;
-
     // 提取文件名
     size_t lastSlash = uri.find_last_of('/');
     std::string filename = (lastSlash != std::string::npos) ? uri.substr(lastSlash + 1) : uri;
 
-    // 调试输出
-    std::cout << "DEBUG: Extracted filename: [" << filename << "]" << std::endl;
-
     std::string fullPath = mediaDirectory_ + filename;
-
-    // 调试输出
-    std::cout << "DEBUG: Full path: [" << fullPath << "]" << std::endl;
 
     // 检查文件是否存在并提取SPS/PPS
     MediaFile mediaFile(fullPath);
@@ -200,53 +209,68 @@ RTSPReply RTSPServer::handleDescribe(const RTSPRequest& request) {
 RTSPReply RTSPServer::handleSetup(const RTSPRequest& request, std::shared_ptr<RTSPSession> session) {
     std::string transport = request.getHeader("Transport");
 
-    std::cout << "DEBUG SETUP: Transport header: [" << transport << "]" << std::endl;
-
     if (transport.empty()) {
-        std::cout << "DEBUG SETUP: Transport header is empty!" << std::endl;
         return RTSPReply::badRequest(request.getCSeq());
     }
 
     int rtpPort, rtcpPort;
-    if (!parseTransport(transport, rtpPort, rtcpPort)) {
-        std::cout << "DEBUG SETUP: Failed to parse transport header: " << transport << std::endl;
+    RTSPSession::TransportMode transportMode;
+    int rtpChannelId, rtcpChannelId;
+
+    if (!parseTransport(transport, rtpPort, rtcpPort, transportMode, rtpChannelId, rtcpChannelId)) {
         return RTSPReply::badRequest(request.getCSeq());
     }
 
-    std::cout << "DEBUG SETUP: Parsed ports - RTP: " << rtpPort << ", RTCP: " << rtcpPort << std::endl;
+    // 设置传输模式
+    session->setTransportMode(transportMode);
 
-    session->setRTPPort(rtpPort);
-    session->setRTCPPort(rtcpPort);
+    if (transportMode == RTSPSession::TCP_TRANSPORT) {
+        session->setInterleavedChannels(rtpChannelId, rtcpChannelId);
+        // TCP模式下不需要UDP端口
+        session->setRTPPort(0);
+        session->setRTCPPort(0);
+        session->setServerRTPPort(0);
+        session->setServerRTCPPort(0);
+    } else {
+        // 分配服务器端口
+        int serverRtpPort = allocateRtpPort();
+        int serverRtcpPort = serverRtpPort + 1;
+
+        session->setRTPPort(rtpPort);
+        session->setRTCPPort(rtcpPort);
+        session->setServerRTPPort(serverRtpPort);
+        session->setServerRTCPPort(serverRtcpPort);
+    }
+
     session->setState(RTSPSession::READY);
 
     // 提取媒体文件名
     std::string uri = request.getUri();
 
-    // 调试输出
-    std::cout << "DEBUG SETUP: Received URI: [" << uri << "]" << std::endl;
-
     // 移除可能的 /* 后缀
     size_t controlPos = uri.find("/*");
     if (controlPos != std::string::npos) {
         uri = uri.substr(0, controlPos);
-        std::cout << "DEBUG SETUP: Cleaned URI: [" << uri << "]" << std::endl;
     }
 
     size_t lastSlash = uri.find_last_of('/');
     std::string filename = (lastSlash != std::string::npos) ? uri.substr(lastSlash + 1) : uri;
-
-    // 调试输出
-    std::cout << "DEBUG SETUP: Extracted filename: [" << filename << "]" << std::endl;
-
     std::string fullMediaPath = mediaDirectory_ + filename;
-
-    // 调试输出
-    std::cout << "DEBUG SETUP: Full media path: [" << fullMediaPath << "]" << std::endl;
 
     session->setMediaFile(fullMediaPath);
 
     RTSPReply reply = RTSPReply::ok(request.getCSeq(), session->getSessionId());
-    reply.setHeader("Transport", "RTP/AVP;unicast;client_port=" + std::to_string(rtpPort) + "-" + std::to_string(rtcpPort));
+
+    // 根据传输模式生成不同的Transport响应头
+    std::string transportHeader;
+    if (transportMode == RTSPSession::TCP_TRANSPORT) {
+        transportHeader = "RTP/AVP/TCP;unicast;interleaved=" + std::to_string(rtpChannelId) + "-" + std::to_string(rtcpChannelId);
+    } else {
+        transportHeader = "RTP/AVP;unicast;client_port=" + std::to_string(rtpPort) + "-" + std::to_string(rtcpPort) +
+                         ";server_port=" + std::to_string(session->getServerRTPPort()) + "-" + std::to_string(session->getServerRTCPPort());
+    }
+
+    reply.setHeader("Transport", transportHeader);
 
     return reply;
 }
@@ -307,20 +331,40 @@ void RTSPServer::startStreaming(std::shared_ptr<RTSPSession> session) {
     RTPHelper rtpHelper;
     rtpHelper.setPayloadType(96); // H.264
 
+    // 检查传输模式
+    if (session->isTCPMode()) {
+        std::cout << "Starting TCP streaming with interleaved channels RTP=" << session->getRTPChannelId()
+                 << ", RTCP=" << session->getRTCPChannelId() << std::endl;
+        startTCPStreaming(session, mediaFile, rtpHelper);
+        return;
+    }
+
+    // UDP模式流媒体传输
+    std::cout << "Starting UDP streaming..." << std::endl;
+
     // 创建 UDP socket 用于发送 RTP 包
     int udpSocket = socket(AF_INET, SOCK_DGRAM, 0);
     if (udpSocket < 0) {
-        std::cerr << "Failed to create UDP socket" << std::endl;
+        std::cerr << "Failed to create UDP socket: " << strerror(errno) << std::endl;
+        return;
+    }
+
+    // 绑定到分配的服务器端口
+    struct sockaddr_in serverAddr;
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_addr.s_addr = INADDR_ANY;
+    serverAddr.sin_port = htons(session->getServerRTPPort());
+
+    if (bind(udpSocket, (struct sockaddr*)&serverAddr, sizeof(serverAddr)) < 0) {
+        std::cerr << "Failed to bind to server RTP port " << session->getServerRTPPort()
+                  << ": " << strerror(errno) << std::endl;
+        close(udpSocket);
         return;
     }
 
     struct sockaddr_in clientAddr;
     clientAddr.sin_family = AF_INET;
     clientAddr.sin_port = htons(session->getRTPPort());
-
-    // 调试：显示要发送到的地址
-    std::cout << "DEBUG: Client IP from session: " << session->getClientIP() << std::endl;
-    std::cout << "DEBUG: RTP Port: " << session->getRTPPort() << std::endl;
 
     int result = inet_pton(AF_INET, session->getClientIP().c_str(), &clientAddr.sin_addr);
     if (result <= 0) {
@@ -331,7 +375,6 @@ void RTSPServer::startStreaming(std::shared_ptr<RTSPSession> session) {
     // 验证地址设置
     char addrStr[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &clientAddr.sin_addr, addrStr, INET_ADDRSTRLEN);
-    std::cout << "DEBUG: Resolved target address: " << addrStr << ":" << ntohs(clientAddr.sin_port) << std::endl;
 
     uint32_t timestamp = 0;
     const uint32_t timestampIncrement = 3600; // 90kHz / 25fps
@@ -367,57 +410,28 @@ void RTSPServer::startStreaming(std::shared_ptr<RTSPSession> session) {
             sentKeyFrame = true;
         }
 
-        // 只显示前几帧的详细信息，避免日志过多
-        if (frameCount <= 10) {
-            std::cout << "Frame " << frameCount << ": size=" << frameData.size() << " bytes";
-            std::cout << ", NAL type=" << (int)nalType;
-
-            // 显示前几个字节来检查NAL单元类型
-            if (frameData.size() >= 4) {
-                std::cout << ", header=[0x" << std::hex;
-                for (int i = 0; i < std::min(4, (int)frameData.size()); i++) {
-                    std::cout << static_cast<int>(frameData[i]);
-                    if (i < 3) std::cout << " ";
-                }
-                std::cout << std::dec << "]";
-            }
-            std::cout << std::endl;
-        } else if (frameCount % 100 == 0) {
+        // 每100帧显示进度
+        if (frameCount % 100 == 0) {
             std::cout << "Sent " << frameCount << " frames..." << std::endl;
         }
 
         auto rtpPackets = rtpHelper.packetizeH264(frameData, timestamp);
 
-        if (frameCount <= 10) {
-            std::cout << "Generated " << rtpPackets.size() << " RTP packets" << std::endl;
-        }
-
         for (size_t i = 0; i < rtpPackets.size(); i++) {
             const auto& packet = rtpPackets[i];
-
-            // 显示前几个RTP包的详细信息
-            if (frameCount <= 5 || (frameCount == 4 && rtpPackets.size() > 1)) {
-                std::cout << "  RTP packet " << (i+1) << "/" << rtpPackets.size()
-                         << ": size=" << packet.size() << " bytes";
-                if (packet.size() >= 12) {
-                    // RTP头部分析
-                    uint16_t seqNum = ntohs(*reinterpret_cast<const uint16_t*>(packet.data() + 2));
-                    uint32_t rtpTimestamp = ntohl(*reinterpret_cast<const uint32_t*>(packet.data() + 4));
-                    uint8_t marker = packet[1] & 0x80;
-                    std::cout << ", seq=" << seqNum << ", ts=" << rtpTimestamp << ", marker=" << (marker ? 1 : 0);
-                }
-                std::cout << std::endl;
-            }
 
             ssize_t sent = sendto(udpSocket, packet.data(), packet.size(), 0,
                    (struct sockaddr*)&clientAddr, sizeof(clientAddr));
             if (sent < 0) {
-                std::cerr << "ERROR: Failed to send RTP packet: " << strerror(errno) << std::endl;
+                std::cerr << "ERROR: Failed to send RTP packet: " << strerror(errno) << " (errno=" << errno << ")" << std::endl;
                 std::cerr << "Target: " << addrStr << ":" << ntohs(clientAddr.sin_port) << std::endl;
+                std::cerr << "Socket fd: " << udpSocket << ", packet size: " << packet.size() << std::endl;
+                // 网络不可达或连接被拒绝时，暂停一下再继续
+                if (errno == ENETUNREACH || errno == ECONNREFUSED) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                }
             } else if (sent != static_cast<ssize_t>(packet.size())) {
                 std::cerr << "WARNING: Partial send - expected " << packet.size() << " bytes, sent " << sent << " bytes" << std::endl;
-            } else if (frameCount <= 5 && i == 0) {
-                std::cout << "  Successfully sent " << sent << " bytes to " << addrStr << ":" << ntohs(clientAddr.sin_port) << std::endl;
             }
         }
 
@@ -429,7 +443,88 @@ void RTSPServer::startStreaming(std::shared_ptr<RTSPSession> session) {
 
     close(udpSocket);
     std::cout << "Streaming stopped for session: " << session->getSessionId() << std::endl;
-    std::cout << "Total frames sent: " << frameCount << std::endl;
+}
+
+void RTSPServer::startTCPStreaming(std::shared_ptr<RTSPSession> session, MediaFile& mediaFile, RTPHelper& rtpHelper) {
+    int clientSocket = session->getClientSocket();
+    int rtpChannelId = session->getRTPChannelId();
+
+
+    uint32_t timestamp = 0;
+    const uint32_t timestampIncrement = 3600; // 90kHz / 25fps
+    int frameCount = 0;
+    bool sentKeyFrame = false;
+
+    while (session->getState() == RTSPSession::PLAYING) {
+        auto frameData = mediaFile.readNextFrame();
+        if (frameData.empty()) {
+            std::cout << "End of file reached, restarting from beginning..." << std::endl;
+            mediaFile.reset();
+            timestamp = 0;
+            frameCount = 0;
+            sentKeyFrame = false;
+            continue;
+        }
+
+        frameCount++;
+
+        // 检查NAL单元类型
+        uint8_t nalType = frameData[0] & 0x1F;
+        bool isSPS = (nalType == 7);
+        bool isPPS = (nalType == 8);
+        bool isIDR = (nalType == 5);
+        bool isKeyFrame = isSPS || isPPS || isIDR;
+
+        // 确保首先发送SPS/PPS，然后才发送IDR帧
+        if (!sentKeyFrame) {
+            // 优先发送SPS/PPS参数集，然后发送IDR帧
+            if (!isSPS && !isPPS && !isIDR) {
+                continue; // 跳过非关键NAL单元
+            }
+        }
+
+        if (isKeyFrame) {
+            sentKeyFrame = true;
+        }
+
+        auto rtpPackets = rtpHelper.packetizeH264(frameData, timestamp);
+
+        for (size_t i = 0; i < rtpPackets.size(); i++) {
+            const auto& packet = rtpPackets[i];
+
+            // 创建RTSP interleaved格式：$<channel><length><RTP data>
+            std::vector<uint8_t> interleavedFrame;
+            interleavedFrame.push_back('$');  // Magic byte
+            interleavedFrame.push_back(static_cast<uint8_t>(rtpChannelId));  // Channel ID
+
+            // 添加2字节长度（网络字节序）
+            uint16_t packetLen = static_cast<uint16_t>(packet.size());
+            interleavedFrame.push_back((packetLen >> 8) & 0xFF);
+            interleavedFrame.push_back(packetLen & 0xFF);
+
+            // 添加RTP数据
+            interleavedFrame.insert(interleavedFrame.end(), packet.begin(), packet.end());
+
+
+            // 通过TCP socket发送interleaved frame
+            ssize_t sent = send(clientSocket, interleavedFrame.data(), interleavedFrame.size(), 0);
+            if (sent < 0) {
+                std::cerr << "ERROR: Failed to send TCP RTP packet: " << strerror(errno) << std::endl;
+                std::cerr << "Socket: " << clientSocket << ", frame size: " << interleavedFrame.size() << std::endl;
+                return;  // 连接断开，退出流媒体
+            } else if (sent != static_cast<ssize_t>(interleavedFrame.size())) {
+                std::cerr << "WARNING: Partial TCP send - expected " << interleavedFrame.size()
+                         << " bytes, sent " << sent << " bytes" << std::endl;
+            }
+        }
+
+        timestamp += timestampIncrement;
+
+        // 控制发送速率 (约25fps)
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+
+    std::cout << "TCP streaming stopped for session: " << session->getSessionId() << std::endl;
 }
 
 std::string RTSPServer::generateSessionId() {
@@ -443,13 +538,20 @@ std::string RTSPServer::getClientIP(int socket) {
     struct sockaddr_in addr;
     socklen_t len = sizeof(addr);
     if (getpeername(socket, (struct sockaddr*)&addr, &len) == 0) {
-        return inet_ntoa(addr.sin_addr);
+        std::string clientIP = inet_ntoa(addr.sin_addr);
+        // 对于远程连接，直接使用检测到的IP
+        // 如果是本地回环地址，可能需要特殊处理
+
+        return clientIP;
     }
     return "127.0.0.1";
 }
 
 std::string RTSPServer::getServerIP() {
-    // 获取服务器的实际 IP 地址
+    // 如果配置了公网IP，优先使用配置的IP
+    if (!publicIP_.empty()) {
+        return publicIP_;
+    }
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock == -1) {
         return "127.0.0.1";
@@ -476,35 +578,57 @@ std::string RTSPServer::getServerIP() {
     return inet_ntoa(local_addr.sin_addr);
 }
 
-bool RTSPServer::parseTransport(const std::string& transport, int& rtpPort, int& rtcpPort) {
-    std::cout << "DEBUG parseTransport: Input transport string: [" << transport << "]" << std::endl;
+bool RTSPServer::parseTransport(const std::string& transport, int& rtpPort, int& rtcpPort,
+                               RTSPSession::TransportMode& mode, int& rtpChannelId, int& rtcpChannelId) {
+
+    // 初始化输出参数
+    mode = RTSPSession::UDP_TRANSPORT;
+    rtpChannelId = 0;
+    rtcpChannelId = 1;
 
     // 检查是否是RTP over TCP模式 (interleaved)
     size_t interleavedPos = transport.find("interleaved=");
     if (interleavedPos != std::string::npos) {
-        std::cout << "DEBUG parseTransport: Detected RTP over TCP (interleaved) mode" << std::endl;
+        mode = RTSPSession::TCP_TRANSPORT;
 
-        // 对于RTP over TCP，我们不需要UDP端口，但仍需要返回一些值
-        // 这里我们暂时返回失败，因为我们的服务器目前不支持RTP over TCP
-        std::cout << "DEBUG parseTransport: RTP over TCP not supported, rejecting request" << std::endl;
-        return false;
+        // 解析 interleaved 通道：interleaved=0-1
+        size_t equalPos = interleavedPos + 12; // "interleaved="的长度
+        size_t endPos = transport.find_first_of(" ;", equalPos);
+        if (endPos == std::string::npos) {
+            endPos = transport.length();
+        }
+
+        std::string channelStr = transport.substr(equalPos, endPos - equalPos);
+
+        size_t dashPos = channelStr.find('-');
+        if (dashPos != std::string::npos) {
+            try {
+                rtpChannelId = std::stoi(channelStr.substr(0, dashPos));
+                rtcpChannelId = std::stoi(channelStr.substr(dashPos + 1));
+                // 对于TCP模式，端口不重要，但设置为0表示无效
+                rtpPort = 0;
+                rtcpPort = 0;
+                return true;
+            } catch (const std::exception& e) {
+                return false;
+            }
+        } else {
+            return false;
+        }
     }
 
     // 处理RTP over UDP模式
     size_t clientPortPos = transport.find("client_port=");
     if (clientPortPos == std::string::npos) {
-        std::cout << "DEBUG parseTransport: 'client_port=' not found in UDP mode" << std::endl;
         return false;
     }
 
     // 提取client_port=后面的部分
     std::string portStr = transport.substr(clientPortPos + 12);
-    std::cout << "DEBUG parseTransport: Port string after client_port=: [" << portStr << "]" << std::endl;
 
     // 查找端口范围的分隔符，可能是'-'或者其他字符
     size_t dashPos = portStr.find('-');
     if (dashPos == std::string::npos) {
-        std::cout << "DEBUG parseTransport: '-' not found in port string" << std::endl;
         return false;
     }
 
@@ -521,16 +645,11 @@ bool RTSPServer::parseTransport(const std::string& transport, int& rtpPort, int&
         rtcpPortStr = remainingStr;
     }
 
-    std::cout << "DEBUG parseTransport: RTP port string: [" << rtpPortStr << "]" << std::endl;
-    std::cout << "DEBUG parseTransport: RTCP port string: [" << rtcpPortStr << "]" << std::endl;
-
     try {
         rtpPort = std::stoi(rtpPortStr);
         rtcpPort = std::stoi(rtcpPortStr);
-        std::cout << "DEBUG parseTransport: Successfully parsed UDP - RTP: " << rtpPort << ", RTCP: " << rtcpPort << std::endl;
         return true;
     } catch (const std::exception& e) {
-        std::cout << "DEBUG parseTransport: Exception while parsing ports: " << e.what() << std::endl;
         return false;
     }
 }
@@ -552,7 +671,6 @@ std::string RTSPServer::generateSDP(const std::string& filename, const std::stri
     // 如果有SPS/PPS参数，添加到SDP中
     if (!sps.empty() && !pps.empty()) {
         oss << "a=fmtp:96 profile-level-id=64001f;sprop-parameter-sets=" << sps << "," << pps << "\r\n";
-        std::cout << "DEBUG: Added SPS/PPS to SDP: " << sps << "," << pps << std::endl;
     }
 
     oss << "a=control:rtsp://" << serverIP << ":" << port_ << "/" << filename << "\r\n";
@@ -577,10 +695,8 @@ void RTSPServer::extractSPSandPPS(MediaFile& mediaFile, std::string& sps, std::s
 
         if (nalType == 7) { // SPS
             sps = base64Encode(frameData);
-            std::cout << "DEBUG: Found SPS, length: " << frameData.size() << std::endl;
         } else if (nalType == 8) { // PPS
             pps = base64Encode(frameData);
-            std::cout << "DEBUG: Found PPS, length: " << frameData.size() << std::endl;
         }
 
         // 如果找到了SPS和PPS就退出
@@ -618,6 +734,16 @@ std::string RTSPServer::base64Encode(const std::vector<uint8_t>& data) {
     }
 
     return result;
+}
+
+int RTSPServer::allocateRtpPort() {
+    // 分配一个可用的RTP端口（偶数端口用于RTP，奇数端口用于RTCP）
+    int port = currentRtpPort_;
+    currentRtpPort_ += 2; // 跳过RTCP端口
+    if (currentRtpPort_ >= rtpPortMax_) {
+        currentRtpPort_ = rtpPortMin_; // 循环使用端口
+    }
+    return port;
 }
 
 bool RTSPServer::createServerSocket() {

@@ -24,6 +24,9 @@ make
 # With options
 ./rtsp_server_cl -p 8554 -d /path/to/media
 
+# For remote deployment with public IP
+./rtsp_server_cl -p 554 -i 120.55.73.181 -d /path/to/media
+
 # Help
 ./rtsp_server_cl -h
 ```
@@ -119,9 +122,11 @@ if (!file_.is_open()) {
 ## Configuration Notes
 
 ### Remote Deployment
-- getServerIP() automatically detects server IP for SDP generation
-- No hardcoded IP addresses in protocol responses
-- SDP files updated with actual deployment IP
+- Use `-i <public_ip>` parameter to specify public IP for remote deployment
+- getServerIP() prioritizes configured public IP over auto-detection
+- SDP responses include correct public IP for NAT environments
+- Transport responses include server_port parameters for better NAT traversal
+- RTP sockets bind to specific server ports (50000-50099 range) for consistent communication
 
 ### Performance Settings
 - BUFFER_SIZE: Controls MediaFile reading buffer

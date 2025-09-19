@@ -26,6 +26,9 @@ public:
     // 设置媒体文件目录
     void setMediaDirectory(const std::string& dir);
 
+    // 设置公网IP地址（用于远程部署）
+    void setPublicIP(const std::string& publicIP);
+
 private:
     int port_;
     int serverSocket_;
@@ -33,6 +36,10 @@ private:
     std::unique_ptr<ThreadPool> threadPool_;
 
     std::string mediaDirectory_;
+    std::string publicIP_;  // 公网IP地址
+    int rtpPortMin_;        // RTP端口范围最小值
+    int rtpPortMax_;        // RTP端口范围最大值
+    int currentRtpPort_;    // 当前分配的RTP端口
     std::mutex sessionsMutex_;
     std::map<std::string, std::shared_ptr<RTSPSession>> sessions_;
 
@@ -59,16 +66,19 @@ private:
 
     // 媒体流发送
     void startStreaming(std::shared_ptr<RTSPSession> session);
+    void startTCPStreaming(std::shared_ptr<RTSPSession> session, MediaFile& mediaFile, RTPHelper& rtpHelper);
     void streamingLoop(std::shared_ptr<RTSPSession> session);
 
     // 工具函数
     std::string generateSessionId();
     std::string getClientIP(int socket);
     std::string getServerIP();
-    bool parseTransport(const std::string& transport, int& rtpPort, int& rtcpPort);
+    bool parseTransport(const std::string& transport, int& rtpPort, int& rtcpPort,
+                        RTSPSession::TransportMode& mode, int& rtpChannelId, int& rtcpChannelId);
     std::string generateSDP(const std::string& filename, const std::string& sps = "", const std::string& pps = "");
     void extractSPSandPPS(MediaFile& mediaFile, std::string& sps, std::string& pps);
     std::string base64Encode(const std::vector<uint8_t>& data);
+    int allocateRtpPort();  // 分配RTP端口
 
     // 网络相关
     bool createServerSocket();
